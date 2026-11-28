@@ -16165,7 +16165,11 @@ window.ForjaGLB = (function(){
     }
     function worldEngineCtxLost(){
       if(worldEngineLost) return true;
-      if(!worldEngine) return false;
+      /* Sin motor no hay mundo que dibuje: un motor nulo (la
+         renovación anterior no pudo crear el nuevo) también es
+         pérdida, para que el bucle lo reintente en vez de dar
+         por sano un mundo que cuelga de un renderizador muerto. */
+      if(!worldEngine) return true;
       try{
         var gl = worldEngine.getContext();
         return !!(gl && gl.isContextLost && gl.isContextLost());
@@ -16180,16 +16184,24 @@ window.ForjaGLB = (function(){
     function recoverWorldEngine(){
       var old = worldEngine;
       var wasLive = liveWorld;
+      /* El motor nuevo se crea ANTES de soltar el viejo (28 nov
+         2026): si la creación falla — el teléfono sigue sin
+         contextos o sin memoria gráfica —, el viejo queda en su
+         sitio y la marca de pérdida sigue puesta, así el bucle
+         lo reintenta a los 5 s. Antes se soltaba el viejo primero
+         y se dejaba worldEngine en null: los mundos quedaban
+         colgando del renderizador muerto y la comprobación de
+         pérdida devolvía «sano», así que nadie volvía a intentar
+         la renovación y el mundo quedaba en su foto para siempre. */
+      var rd = createWorldEngine();
       if(old){
         var ocv = old.domElement;
         try{ old.dispose(); }catch(e){}
         try{ if(old.forceContextLoss) old.forceContextLoss(); }catch(e){}
         if(ocv && ocv.parentNode) ocv.parentNode.removeChild(ocv);
       }
-      worldEngine = null;
       worldEngineLost = false;
       worldEngineLostAt = 0;
-      var rd = createWorldEngine();
       for(var k in worlds){
         if(worlds[k]){
           worlds[k].renderer = rd;
@@ -17927,6 +17939,7 @@ window.ForjaGLB = (function(){
     var lastFrameAt = 0;      /* cuándo se dibujó el último */
     var liveCheckAt = 0;      /* en qué cuadro toca la comprobación en vivo de esta entrada */
     var liveCheckDone = true; /* la comprobación en vivo de esta entrada ya se hizo */
+    var liveEscalated = false; /* esta entrada ya renovó el motor por lienzo vacío (una sola vez) */
     var entryCold = false;    /* el mundo en pantalla se abrió sin el personaje listo */
     var stallFixes = 0;       /* reaperturas seguidas por cuadros detenidos (se reinicia al dibujar) */
     var lastStallFixAt = 0;   /* última reapertura por parón (freno entre reaperturas) */
@@ -17942,6 +17955,7 @@ window.ForjaGLB = (function(){
       entryCold = !(modelReady || altActive);
       liveCheckAt = framesRendered + 45;
       liveCheckDone = false;
+      liveEscalated = false;
       lastFrameAt = Date.now();
       liveWorld = w;
       w.scene.add(worldPivot);
@@ -18001,17 +18015,36 @@ window.ForjaGLB = (function(){
           if(px[i + 3] > 8 && (px[i] > 12 || px[i + 1] > 12 || px[i + 2] > 12)) colored++;
         }
         if(!samples || colored / samples >= 0.30) return;   /* el mundo pinta: nada que hacer */
-        blog("Comprobación en vivo: el mundo dibujó pero su lienzo salió casi vacío (" + Math.round(colored / samples * 100) + " % pintado); se reconstruye una vez en modo sencillo.");
-        plainRebuildOnce(w);
+        var pct = Math.round(colored / samples * 100);
+        if(plainRebuildOnce(w)){
+          blog("Comprobación en vivo: el mundo dibujó pero su lienzo salió casi vacío (" + pct + " % pintado); se reconstruye una vez en modo sencillo.");
+          return;   /* reconstruido: al reabrirse, enterWorld vuelve a armar la comprobación */
+        }
+        /* Ya se reconstruyó en modo sencillo y sigue vacío (28 nov
+           2026): el fallo no vive en los materiales ni en las
+           sombras, sino en el motor o en el lienzo — contexto muerto
+           que no se reporta como perdido, o dibujo que no llega —.
+           Se renueva el motor gráfico una vez por entrada, con el
+           mismo freno de 5 s del vigilante, para que el mundo nazca
+           en un contexto limpio. Si ni así pintara, no hay bucle:
+           la renovación la reintentan el bucle y el guardián. */
+        if(liveEscalated) return;
+        if(Date.now() - (worldRebuildAt.__engine || 0) <= 5000) return;
+        liveEscalated = true;
+        worldRebuildAt.__engine = Date.now();
+        blog("Comprobación en vivo: el mundo sigue casi vacío (" + pct + " % pintado) tras la reconstrucción sencilla; renovando el motor gráfico.");
+        try{ recoverWorldEngine(); }
+        catch(e){ blog("La renovación del motor falló: " + (e && e.message ? e.message : e)); }
       }catch(e){}
     }
     function plainRebuildOnce(w){
       var kind = null;
       for(var k in worlds) if(worlds[k] === w) kind = k;
-      if(!kind || plainRebuilt[kind]) return;
+      if(!kind || plainRebuilt[kind]) return false;
       plainRebuilt[kind] = true;
       simpleWorldMode = true;
       rebuildWorld(kind);
+      return true;
     }
 
     /* ===== Comprobación del personaje en su sitio (21 nov 2026) =====
